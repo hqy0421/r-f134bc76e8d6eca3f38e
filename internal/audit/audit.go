@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"servicefederator/internal/store"
@@ -46,7 +47,7 @@ func (a *Auditor) Run(ctx context.Context) (Report, error) {
 	defer tx.Rollback()
 	checks := []func(context.Context, *sql.Tx) ([]Finding, error){
 		checkOutboxWatermarks, checkInboxWatermarks, checkImportSources, checkOrphanEndpointSources,
-		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts,
+		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts, checkDependencyRules,
 	}
 	for _, check := range checks {
 		findings, err := check(ctx, tx)
@@ -254,4 +255,36 @@ func checkReceipts(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 		findings = append(findings, Finding{Code: "DUPLICATE_RECEIPT", Severity: SeverityWarning, Object: fmt.Sprintf("%s/%d", source, sequence), Detail: fmt.Sprintf("sequence has %d receipts", count)})
 	}
 	return findings, rows.Err()
+}
+
+// checkDependencyRules guarantees the persisted dependency graph stays acyclic.
+// Writers reject cycles, so a finding here means the database was altered out of
+// band; it is reported rather than silently repaired.
+func checkDependencyRules(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT namespace,name,dependency_namespace,dependency_name FROM import_dependencies
+		ORDER BY namespace,name,dependency_namespace,dependency_name`)
+	if err != nil {
+		return nil, fmt.Errorf("audit dependency rules: %w", err)
+	}
+	defer rows.Close()
+	rules := make(map[store.ServiceKey][]store.ServiceKey)
+	for rows.Next() {
+		var owner, dependency store.ServiceKey
+		if err := rows.Scan(&owner.Namespace, &owner.Name, &dependency.Namespace, &dependency.Name); err != nil {
+			return nil, err
+		}
+		rules[owner] = append(rules[owner], dependency)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if chain := store.DependencyCycleChain(rules); len(chain) > 0 {
+		parts := make([]string, 0, len(chain))
+		for _, key := range chain {
+			parts = append(parts, key.String())
+		}
+		return []Finding{{Code: "DEPENDENCY_CYCLE", Severity: SeverityError, Object: parts[0],
+			Detail: "dependency graph contains a cycle: " + strings.Join(parts, " -> ")}}, nil
+	}
+	return nil, nil
 }

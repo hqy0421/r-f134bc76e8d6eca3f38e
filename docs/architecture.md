@@ -22,6 +22,16 @@ The import is a read model for a namespace/name key. `endpoint_sources` records 
 
 An HTTP probe is keyed by source cluster, service UID, export epoch, endpoint UID, endpoint instance generation and port name. The tuple is intentionally more specific than an address. A new contract, source or process gets no health status until it is checked. The `/healthz` request goes to the selected target port and stores its bounded lease; consumers expose the result beside the imported endpoint.
 
+## Dependencies and readiness
+
+Dependency rules are local consumer configuration: a map from an import key to the import keys it requires. They live in their own table keyed by the display key, not by import identity, so a withdrawal never erases a rule and a re-import is judged by the same requirements. A `PUT` replaces a key's whole set atomically and an empty set removes it.
+
+Readiness is derived on every read, never stored. An import is ready when its own probe passed and every dependency is itself ready, recursively. An import with no configured rules is judged only by its own probe, so an unrelated blocked import cannot degrade it. Because the result is recomputed from the import, its probe verdicts and the rules, a re-import plus a fresh probe recovers automatically and a process restart reuses the same rules with no reconciliation step.
+
+A rule set that would make availability depend on itself is rejected as a cycle (including a self reference) and the previous rules remain. Cycle detection runs on the whole graph inside the write transaction, so the rejection is atomic. `/v1/audit` re-checks the persisted graph so an out-of-band edit is reported rather than silently trusted.
+
+When a dependency is unavailable, the readiness result carries a `chain` of import keys from the requesting import to the failing node; its last element is the import whose projection or probe is missing. The raw stored probe verdicts are a separate read (`/v1/imports/{namespace}/{name}/probes`) and are never rewritten by dependency evaluation, so the original instance health stays independently queryable while the import is blocked.
+
 ## Migration
 
-Schema version 1 recorded fixed imported rows without delivery logs, export epochs or source reference tables. Its executable writer is `cmd/legacy-fixture`. The upgrade groups the original rows by source service, creates epoch 1 source exports, reconciles each display key, projects endpoint ownership and records one receipt per source. Schema version 2 gains generation-bound probe leases in version 3. The database cluster identity is retained throughout and prevents accidental attachment to another cluster process.
+Schema version 1 recorded fixed imported rows without delivery logs, export epochs or source reference tables. Its executable writer is `cmd/legacy-fixture`. The upgrade groups the original rows by source service, creates epoch 1 source exports, reconciles each display key, projects endpoint ownership and records one receipt per source. Schema version 2 gains generation-bound probe leases in version 3. Schema version 4 adds the dependency rule table only; it does not rewrite imports or probes. The database cluster identity is retained throughout and prevents accidental attachment to another cluster process.

@@ -80,6 +80,13 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/imports", a.listImports)
 	mux.HandleFunc("GET /v1/imports/{namespace}/{name}", a.getImport)
 	mux.HandleFunc("POST /v1/imports/{namespace}/{name}/probe", a.probeImport)
+	mux.HandleFunc("GET /v1/imports/{namespace}/{name}/probes", a.importProbes)
+	mux.HandleFunc("GET /v1/imports/{namespace}/{name}/ready", a.importReadiness)
+	mux.HandleFunc("GET /v1/imports/{namespace}/{name}/dependencies", a.getDependencies)
+	mux.HandleFunc("PUT /v1/imports/{namespace}/{name}/dependencies", a.putDependencies)
+	mux.HandleFunc("DELETE /v1/imports/{namespace}/{name}/dependencies", a.deleteDependencies)
+	mux.HandleFunc("GET /v1/ready", a.ready)
+	mux.HandleFunc("GET /v1/readiness", a.listReadiness)
 	mux.HandleFunc("GET /v1/receipts", a.receipts)
 	mux.HandleFunc("GET /v1/audit", a.audit)
 	mux.HandleFunc("GET /v1/faults", a.getFaults)
@@ -292,6 +299,86 @@ func (a *App) probeImport(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, value)
 }
+func (a *App) importProbes(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Store.ImportProbes(r.Context(), store.ServiceKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) importReadiness(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Projection.Readiness(r.Context(), r.PathValue("namespace"), r.PathValue("name"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) listReadiness(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Projection.ListReadiness(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) ready(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Projection.ListReadiness(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	ready := true
+	for _, item := range value {
+		// Only projected imports are judged process-wide. A rule prepared for a
+		// key that is not projected (for example a dependency not yet received)
+		// does not by itself make the consumer unready; it blocks only the
+		// imports that require it.
+		if item.Imported && !item.Ready {
+			ready = false
+			break
+		}
+	}
+	status := http.StatusOK
+	if !ready {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, map[string]any{"ready": ready, "readiness": value})
+}
+func (a *App) getDependencies(w http.ResponseWriter, r *http.Request) {
+	key := store.ServiceKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
+	value, err := a.Projection.Dependencies(r.Context(), key.Namespace, key.Name)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"key": key, "dependencies": value})
+}
+func (a *App) putDependencies(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Dependencies []store.ServiceKey `json:"dependencies"`
+	}
+	if err := decodeJSON(r, &request); err != nil {
+		writeError(w, err)
+		return
+	}
+	key := store.ServiceKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
+	value, err := a.Projection.SetDependencies(r.Context(), key.Namespace, key.Name, request.Dependencies)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"key": key, "dependencies": value})
+}
+func (a *App) deleteDependencies(w http.ResponseWriter, r *http.Request) {
+	key := store.ServiceKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
+	if err := a.Projection.ClearDependencies(r.Context(), key.Namespace, key.Name); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"key": key, "dependencies": []store.ServiceKey{}})
+}
 func (a *App) receipts(w http.ResponseWriter, r *http.Request) {
 	value, err := a.Projection.Receipts(r.Context(), intQuery(r, "limit", 100))
 	if err != nil {
@@ -348,7 +435,8 @@ func writeError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	if errors.Is(err, store.ErrNotFound) {
 		status = http.StatusNotFound
-	} else if errors.Is(err, store.ErrStaleGeneration) || errors.Is(err, store.ErrSequenceGap) || errors.Is(err, store.ErrDigestMismatch) {
+	} else if errors.Is(err, store.ErrStaleGeneration) || errors.Is(err, store.ErrSequenceGap) ||
+		errors.Is(err, store.ErrDigestMismatch) || errors.Is(err, store.ErrDependencyCycle) {
 		status = http.StatusConflict
 	} else if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "unsupported") {
 		status = http.StatusBadRequest

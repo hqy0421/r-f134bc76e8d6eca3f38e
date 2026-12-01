@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
 
 type Store struct {
 	db        *sql.DB
@@ -130,6 +130,12 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if version == 2 {
 		if err := s.migrateV2ToV3(ctx); err != nil {
+			return err
+		}
+		version = 3
+	}
+	if version == 3 {
+		if err := s.migrateV3ToV4(ctx); err != nil {
 			return err
 		}
 	}
@@ -328,6 +334,17 @@ var currentSchemaStatements = []string{
 		created_at TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS receipts_source_idx ON receipts(source_cluster, sequence, id)`,
+	`CREATE TABLE IF NOT EXISTS import_dependencies (
+		namespace TEXT NOT NULL,
+		name TEXT NOT NULL,
+		dependency_namespace TEXT NOT NULL,
+		dependency_name TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY(namespace, name, dependency_namespace, dependency_name)
+	)`,
+	`CREATE INDEX IF NOT EXISTS import_dependencies_dependency_idx
+		ON import_dependencies(dependency_namespace, dependency_name)`,
 }
 
 func compactSQL(value string) string {

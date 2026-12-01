@@ -228,3 +228,36 @@ func (s *Store) migrateV2ToV3(ctx context.Context) error {
 	}
 	return nil
 }
+
+func (s *Store) migrateV3ToV4(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin v3 migration: %w", err)
+	}
+	defer tx.Rollback()
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS import_dependencies (
+			namespace TEXT NOT NULL,
+			name TEXT NOT NULL,
+			dependency_namespace TEXT NOT NULL,
+			dependency_name TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY(namespace, name, dependency_namespace, dependency_name)
+		)`,
+		`CREATE INDEX IF NOT EXISTS import_dependencies_dependency_idx
+			ON import_dependencies(dependency_namespace, dependency_name)`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("upgrade v3 schema: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version=4`); err != nil {
+		return fmt.Errorf("set schema version 4: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit v3 migration: %w", err)
+	}
+	return nil
+}

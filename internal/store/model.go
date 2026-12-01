@@ -22,6 +22,9 @@ var (
 	ErrStaleGeneration = errors.New("stale generation")
 	ErrSequenceGap     = errors.New("sequence gap")
 	ErrDigestMismatch  = errors.New("digest mismatch")
+	// ErrDependencyCycle is returned when a rule set would make availability
+	// depend on itself. The rejected update leaves every previous rule untouched.
+	ErrDependencyCycle = errors.New("dependency cycle")
 	ErrClosed          = errors.New("store closed")
 )
 
@@ -362,6 +365,9 @@ type StateSummary struct {
 	PendingInbox     int            `json:"pending_inbox"`
 	Imports          int            `json:"imports"`
 	HealthyEndpoints int            `json:"healthy_endpoints"`
+	ReadyImports     int            `json:"ready_imports"`
+	BlockedImports   int            `json:"blocked_imports"`
+	DependencyRules  int            `json:"dependency_rules"`
 	GeneratedAt      time.Time      `json:"generated_at"`
 }
 

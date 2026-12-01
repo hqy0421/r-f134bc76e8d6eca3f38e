@@ -1,4 +1,4 @@
-.PHONY: build test vet verify demo failure-demo legacy-fixture
+.PHONY: build test vet verify demo failure-demo readiness-demo legacy-fixture
 
 build:
 	go build ./cmd/servicefederator ./cmd/fixture-service ./cmd/legacy-fixture
@@ -17,6 +17,9 @@ demo:
 
 failure-demo:
 	bash scripts/failure-demo.sh
+
+readiness-demo:
+	bash scripts/readiness-demo.sh
 
 legacy-fixture:
 	mkdir -p var

@@ -9,6 +9,7 @@ ServiceFederator projects an exported HTTP service from one cluster into other c
 - A consumer accepts continuous per-source sequences. Receipt does not acknowledge delivery; the acknowledgement advances only after remote state, the multi-source decision, endpoint ownership, the import and its receipt commit together.
 - Compatible sources can share one projected endpoint. A withdrawal removes only that source's reference and deletes the endpoint after its final reference disappears.
 - Health leases include the source, service UID, export epoch, endpoint UID, instance generation and port name. An address reused by a new process cannot inherit an old result.
+- A consumer can require dependencies for individual imports. An import is ready only when its own instance probe passed and every dependency it requires is currently available, transitively. Readiness is derived on read, so it is never stored out of sync and survives a restart.
 - The version 1 fixed-import database remains executable input. Opening it with the current server migrates source ownership and emits one migration receipt per original source.
 
 ## Run the topology
@@ -28,6 +29,13 @@ GET  /v1/services
 GET  /v1/outbox/{peer}
 GET  /v1/imports
 GET  /v1/imports/{namespace}/{name}
+GET  /v1/imports/{namespace}/{name}/probes
+GET  /v1/imports/{namespace}/{name}/ready
+GET  /v1/imports/{namespace}/{name}/dependencies
+PUT  /v1/imports/{namespace}/{name}/dependencies
+DELETE /v1/imports/{namespace}/{name}/dependencies
+GET  /v1/ready
+GET  /v1/readiness
 GET  /v1/receipts
 GET  /v1/audit
 ```
@@ -68,6 +76,27 @@ curl -fsS -X DELETE -H 'Content-Type: application/json' \
 
 The consumer records a `withdrawn` receipt after recalculating remaining sources. The import disappears only when no compatible source remains.
 
+### Gate an import on required dependencies
+
+Some imports are only usable when the services they rely on are also projected and healthy. Configure the requirements per import; a `PUT` replaces the full set and an empty set removes the rule:
+
+```bash
+curl -fsS -X PUT -H 'Content-Type: application/json' \
+  --data '{"dependencies":[{"namespace":"default","name":"database"}]}' \
+  http://127.0.0.1:18090/v1/imports/default/checkout/dependencies
+
+curl -fsS -X POST -H 'Content-Type: application/json' --data '{}' \
+  http://127.0.0.1:18090/v1/imports/default/checkout/probe
+curl -fsS -X POST -H 'Content-Type: application/json' --data '{}' \
+  http://127.0.0.1:18090/v1/imports/default/database/probe
+
+curl -fsS http://127.0.0.1:18090/v1/imports/default/checkout/ready
+```
+
+An import is ready only when its own instance probe passed and every transitive dependency is projected, probed and healthy. Imports outside the configured set never affect it. `GET /v1/imports/{namespace}/{name}/probes` returns the raw stored probe verdicts and is unaffected by dependency state, so an operator can always inspect the original health result. `GET /v1/ready` returns `503` while any projected import is blocked; `GET /v1/readiness` lists the derived result for every projected import and every configured rule.
+
+A rule set that would form a cycle (including a self reference) is rejected with `409 Conflict` and the previous rules are preserved unchanged. When a required dependency is withdrawn, `/ready` reports `blocked: true` and a `chain` of import keys leading from the requesting import to the unavailable dependency; the last element names the missing import. Re-importing the dependency and probing it again makes the import ready automatically. Rules are stored in the database and are reused unchanged after a restart.
+
 ### Recover from an interrupted projection
 
 `scripts/failure-demo.sh` enables the `projection-failure` control on one consumer. The message reaches its durable inbox, but its acknowledgement remains behind and the producer retains the outbox row. Clearing the fault, running `POST /v1/reconcile`, and syncing again completes the original sequence without adding a second endpoint.
@@ -84,7 +113,7 @@ go run ./cmd/legacy-fixture -db var/legacy-v1.db -cluster consumer-legacy
 go run ./cmd/servicefederator -db var/legacy-v1.db -cluster consumer-legacy -listen :18095
 ```
 
-The server upgrades the file in place to schema version 3, creates remote source records and endpoint reference rows, and retains a `legacy_migrated` receipt for each source. Opening the file with another cluster ID is rejected.
+The server upgrades the file in place to schema version 4, creates remote source records and endpoint reference rows, and retains a `legacy_migrated` receipt for each source. Opening the file with another cluster ID is rejected. The version 3 to 4 upgrade only adds the dependency rule table; existing imports and probes are untouched.
 
 ## Verification
 
@@ -96,7 +125,7 @@ go vet ./...
 docker build -t servicefederator:local .
 ```
 
-The native tests cover independent fanout streams, sequence gaps, projection acknowledgement boundaries, shared endpoint withdrawal, generation-bound probes, cluster identity and the real v1 migration. `/v1/audit` cross-checks watermarks, imports, source references, decision heads, record digests, live probe ownership and duplicate receipts from one read transaction.
+The native tests cover independent fanout streams, sequence gaps, projection acknowledgement boundaries, shared endpoint withdrawal, generation-bound probes, cluster identity, the real v1 migration and the dependency readiness gate (probe plus transitive availability, out-of-set isolation, cycle rejection with rule preservation, withdrawal chains, re-import recovery and restart persistence). `/v1/audit` cross-checks watermarks, imports, source references, decision heads, record digests, live probe ownership, duplicate receipts and dependency-graph acyclicity from one read transaction.
 
 ## Directory map
 
@@ -108,9 +137,9 @@ internal/discovery    local service and endpoint snapshots
 internal/exporter     immutable export epochs and fanout
 internal/exchange     HTTP delivery and receive streams
 internal/reconcile    pending-message controller
-internal/projection   imported service read model
+internal/projection   imported service read model and readiness gate
 internal/probe        generation-bound HTTP leases
-internal/store        SQLite schema, transactions and migration
+internal/store        SQLite schema, transactions, dependency rules and migration
 internal/audit        cross-table consistency report
-scripts               repeatable normal and failure demonstrations
+scripts               repeatable normal, failure and readiness demonstrations
 ```

@@ -288,14 +288,29 @@ func (s *Store) Summary(ctx context.Context) (StateSummary, error) {
 	if err != nil {
 		return StateSummary{}, err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var peer string
 		var count int
 		if err := rows.Scan(&peer, &count); err != nil {
+			rows.Close()
 			return StateSummary{}, err
 		}
 		summary.PendingOutbox[peer] = count
 	}
-	return summary, rows.Err()
+	if err := rows.Close(); err != nil {
+		return StateSummary{}, err
+	}
+	if err := rows.Err(); err != nil {
+		return StateSummary{}, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT namespace || '/' || name) FROM import_dependencies`).Scan(&summary.DependencyRules); err != nil {
+		return StateSummary{}, fmt.Errorf("count dependency rules: %w", err)
+	}
+	readiness, err := s.readinessCounts(ctx)
+	if err != nil {
+		return StateSummary{}, err
+	}
+	summary.ReadyImports = readiness.ready
+	summary.BlockedImports = readiness.blocked
+	return summary, nil
 }
